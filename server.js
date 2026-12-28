@@ -122,6 +122,12 @@ if (!SUB_TOKEN) {
   console.error('[fatal] SUB_TOKEN is empty');
   process.exit(1);
 }
+const XHTTP_PATH = (() => {
+  let p = (process.env.XHTTP_PATH || `/x/${hmacHex('xhttp-path', 10)}/`).trim();
+  if (!p.startsWith('/')) p = '/' + p;
+  if (!p.endsWith('/')) p += '/';
+  return p;
+})();
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
@@ -635,12 +641,11 @@ function buildLink(host) {
   q.set('encryption', 'none');
   q.set('security', 'tls');
   q.set('sni', host);
-  q.set('type', 'ws');
+  q.set('type', 'xhttp');
   q.set('host', host);
-  q.set('path', WS_PATH);
+  q.set('path', XHTTP_PATH);
+  q.set('mode', 'auto');
   q.set('alpn', 'http/1.1');
-  q.set('fp', 'chrome');
-  q.set('headerType', 'none');
   if (String(process.env.INSECURE || '')) q.set('allowInsecure', '1');
   return `${SCHEME}${UUID}@${host}:443?${q.toString()}#${encodeURIComponent(name)}`;
 }
@@ -659,6 +664,190 @@ function sendPlain(res, status, body) {
   res.end(body);
 }
 
+/* -------------------------------------------------------------------------- */
+/* XHTTP tunnel transport (HTTP request/response streams)                     */
+/* -------------------------------------------------------------------------- */
+
+const xhttpSessions = new Map();
+const XHTTP_MAX_POST = 1000000;
+const XHTTP_PAD_MIN = 100;
+const XHTTP_PAD_MAX = 1000;
+
+function xhttpSession(id) {
+  let s = xhttpSessions.get(id);
+  if (s) return s;
+  s = {
+    id,
+    getBound: false,
+    closed: false,
+    paused: false,
+    nextSeq: 0,
+    pending: new Map(),
+    ready: [],
+    conn: null,
+    relay: null,
+    timer: null,
+  };
+  xhttpSessions.set(id, s);
+  s.timer = setTimeout(() => {
+    if (!s.getBound) {
+      s.closed = true;
+      xhttpSessions.delete(id);
+    }
+  }, 30000);
+  if (s.timer.unref) s.timer.unref();
+  return s;
+}
+
+function xhttpPump(s) {
+  if (s.closed || s.paused || !s.relay) return;
+  while (s.ready.length && !s.closed && !s.paused) {
+    const chunk = s.ready.shift();
+    try {
+      s.relay.onMessage(chunk);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
+
+function xhttpPush(s, seq, payload) {
+  if (s.closed) return false;
+  if (!s.pending.has(seq)) s.pending.set(seq, payload);
+  while (s.pending.has(s.nextSeq)) {
+    const b = s.pending.get(s.nextSeq);
+    s.pending.delete(s.nextSeq);
+    s.nextSeq += 1;
+    if (b && b.length) s.ready.push(b);
+  }
+  xhttpPump(s);
+  return true;
+}
+
+function handleXhttp(req, res, u, pathname) {
+  let padding = '';
+  const ref = req.headers.referer;
+  if (ref) {
+    try {
+      padding = new URL(String(ref)).searchParams.get('x_padding') || '';
+    } catch (e) {
+      padding = '';
+    }
+  } else {
+    padding = u.searchParams.get('x_padding') || '';
+  }
+  if (!padding || padding.length < XHTTP_PAD_MIN || padding.length > XHTTP_PAD_MAX) {
+    return sendPlain(res, 400, 'Bad Request');
+  }
+
+  const seg = pathname.slice(XHTTP_PATH.length).split('/');
+  const sessionId = seg[0] || '';
+  const seqStr = seg[1] || '';
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(sessionId)) return sendPlain(res, 400, 'Bad Request');
+
+  const s = xhttpSession(sessionId);
+  const isUplink = !(req.method === 'GET' && !seqStr);
+
+  if (isUplink) {
+    const chunks = [];
+    let total = 0;
+    let tooBig = false;
+    req.on('data', (d) => {
+      total += d.length;
+      if (total > XHTTP_MAX_POST) {
+        tooBig = true;
+        try {
+          req.destroy();
+        } catch (e) {
+          /* ignore */
+        }
+        return;
+      }
+      chunks.push(d);
+    });
+    req.on('end', () => {
+      if (tooBig) return sendPlain(res, 413, 'Payload Too Large');
+      if (s.closed) return sendPlain(res, 409, 'Conflict');
+      const payload = Buffer.concat(chunks);
+      const seq = Number(seqStr || '0');
+      if (!Number.isFinite(seq) || seq < 0) return sendPlain(res, 400, 'Bad Request');
+      xhttpPush(s, seq, payload);
+      const h = { 'access-control-allow-origin': '*', 'content-length': '0' };
+      if (!payload.length) h['cache-control'] = 'no-store';
+      res.writeHead(200, h);
+      res.end();
+    });
+    req.on('error', () => {
+      try {
+        res.destroy();
+      } catch (e) {
+        /* ignore */
+      }
+    });
+    return;
+  }
+
+  if (s.getBound) return sendPlain(res, 403, 'Forbidden');
+  s.getBound = true;
+  if (s.timer) clearTimeout(s.timer);
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-store',
+    'x-accel-buffering': 'no',
+    'access-control-allow-origin': '*',
+  });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const conn = {
+    onDrain: null,
+    closed: false,
+    send(data) {
+      if (this.closed || !data || !data.length) return !this.closed;
+      try {
+        return res.write(data);
+      } catch (e) {
+        return false;
+      }
+    },
+    pause() {
+      s.paused = true;
+    },
+    resume() {
+      s.paused = false;
+      xhttpPump(s);
+    },
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      s.closed = true;
+      xhttpSessions.delete(s.id);
+      try {
+        res.end();
+      } catch (e) {
+        /* ignore */
+      }
+      if (s.relay) {
+        try {
+          s.relay.onClose();
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    },
+  };
+
+  res.on('drain', () => {
+    if (conn.onDrain) conn.onDrain();
+  });
+  res.on('close', () => conn.close());
+  res.on('error', () => conn.close());
+
+  s.conn = conn;
+  s.relay = createRelayHandler(conn);
+  xhttpPump(s);
+}
+
 const server = http.createServer((req, res) => {
   let u;
   try {
@@ -668,6 +857,10 @@ const server = http.createServer((req, res) => {
   }
   const pathname = u.pathname;
   const isGet = req.method === 'GET' || req.method === 'HEAD';
+
+  if (pathname.startsWith(XHTTP_PATH)) {
+    return handleXhttp(req, res, u, pathname);
+  }
 
   if (isGet && (pathname === '/healthz' || pathname === '/health')) {
     return sendPlain(res, 200, req.method === 'HEAD' ? undefined : 'ok');
